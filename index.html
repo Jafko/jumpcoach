@@ -33,13 +33,17 @@ nav{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;backgroun
 nav button{flex:1;border:0;padding:10px 2px;font-size:15px;white-space:nowrap}
 #ctl{display:flex;width:100%;border-bottom:1px solid var(--line);margin-bottom:4px}#ctl button{font-size:24px}
 .line{display:flex;gap:6px}.line>.step{flex:1;min-width:0}.line>button:not(.step){margin:6px 0}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--ac)}
+.time{display:flex;justify-content:space-between;color:var(--mu);font-size:13px;font-variant-numeric:tabular-nums}
+#warn{background:#5a1d1d;border-radius:10px;padding:10px;margin:8px 0}
 dialog{background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:16px;width:min(94vw,460px);max-height:88vh}
 dialog::backdrop{background:#000b}
 dialog .row{position:sticky;bottom:-16px;background:var(--card);padding:10px 0}
 </style>
 </head>
 <body>
-<main id="app"></main>
+<div id="warn" hidden></div>
+<main id="app"><p style="padding-top:40px;text-align:center">JumpCoach lädt …</p></main>
 <nav id="nav"></nav>
 <dialog id="dlg"></dialog>
 <input type="file" id="file" accept=".json,application/json" multiple hidden>
@@ -49,13 +53,32 @@ const MOVES=['Basic (Bounce)','Jogging','Stomp','High Knees','Butt Kicks','Jumpi
 const FEET=['Geschlossen','Hüftbreit','Weit','Versetzt','Rechtes Bein','Linkes Bein'];
 const TEMPO=['Single','Double'], HANDS=['Hands on','Hands off'];
 const KEY='jumpcoach.v1';
+const VERSION='1.3';
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 
 let db={alias:{},moves:[...MOVES],feet:[...FEET],songs:{},lists:[],lastBackup:0};
-try{Object.assign(db,JSON.parse(localStorage.getItem(KEY))||{})}catch(e){}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(db))}catch(e){alert('Speichern fehlgeschlagen. Bitte sofort eine Sicherung erstellen.')}}
+let idb;
+const openDb=()=>new Promise((ok,no)=>{const r=indexedDB.open('jumpcoach',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const tx=(mode,fn)=>new Promise((ok,no)=>{const t=idb.transaction('kv',mode),r=fn(t.objectStore('kv'));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)});
+async function load(){
+  idb=await openDb();
+  const stored=await tx('readonly',o=>o.get(KEY));
+  const old=localStorage.getItem(KEY);
+  if(stored)Object.assign(db,stored);
+  else if(old){Object.assign(db,JSON.parse(old));await tx('readwrite',o=>o.put(db,KEY))}
+  if(old)localStorage.removeItem(KEY); // erst nach erfolgreicher Übernahme
+}
+let timer=null;
+function save(){if(!timer)timer=setTimeout(flush,300)}
+async function flush(){
+  clearTimeout(timer);timer=null;
+  if(!idb)return;
+  try{await tx('readwrite',o=>o.put(db,KEY));$('#warn').hidden=true}
+  catch(e){const w=$('#warn');w.textContent='Speichern fehlgeschlagen. Bitte unter „Mehr“ eine Sicherung erstellen.';w.hidden=false} // Hinweis statt blockierender Meldung
+}
+addEventListener('pagehide',()=>{if(timer)flush()});
 
 let view='live', openId=null, listId=null;
 let player={id:null};
@@ -66,34 +89,45 @@ const currentId=()=>manual?manual.id:player.id;
 const song=id=>db.songs[id];
 const hasSteps=id=>(song(id)?.steps.length||0)>0;
 const norm=v=>String(v||'').toLowerCase().normalize('NFKC').replace(/\s+/g,' ').trim();
-const same=(a,b)=>norm(a.title)===norm(b.title)&&norm(a.artist)===norm(b.artist)&&(a.dur&&b.dur?Math.abs(a.dur-b.dur)<=3:!!norm(a.artist));
+const nameKey=x=>norm(x.title)+'|'+norm(x.artist);
+const same=(a,b)=>nameKey(a)===nameKey(b)&&(a.dur&&b.dur?Math.abs(a.dur-b.dur)<=3:!!norm(a.artist));
+let byName=new Map();
+function remember(k){const n=nameKey(db.songs[k]);byName.has(n)?byName.get(n).push(k):byName.set(n,[k])}
+function reindex(){byName=new Map();Object.keys(db.songs).forEach(remember)}
 // liefert den Schlüssel des Datensatzes zu einem Spotify-Lied (Doppel teilen sich einen)
 function ensure(meta){
   const a=db.alias[meta.id];if(a&&db.songs[a])return a;
   if(db.songs[meta.id])return meta.id;
-  const twin=Object.keys(db.songs).find(k=>same(db.songs[k],meta));
+  const twin=byName.get(nameKey(meta))?.find(k=>db.songs[k]&&same(db.songs[k],meta));
   if(twin){db.alias[meta.id]=twin;save();return twin}
-  db.songs[meta.id]={...meta,steps:[]};save();return meta.id;
+  db.songs[meta.id]={...meta,steps:[]};remember(meta.id);save();return meta.id;
 }
 // früher angelegte Doppel zusammenführen, ohne unterschiedliche Sprünge zu verlieren
 function dedupe(){
   const sig=x=>JSON.stringify(x.steps.map(t=>[t.move,t.foot,t.tempo,t.hands,t.note]));
-  const keys=Object.keys(db.songs).sort((a,b)=>db.songs[b].steps.length-db.songs[a].steps.length);
-  keys.forEach((k,i)=>{
-    const x=db.songs[k];if(!x)return;
-    for(const o of keys.slice(i+1)){
-      const y=db.songs[o];
-      if(!y||!same(x,y)||(y.steps.length&&sig(x)!==sig(y)))continue;
-      delete db.songs[o];db.alias[o]=k;
-      for(const a in db.alias)if(db.alias[a]===o)db.alias[a]=k;
-      for(const l of db.lists){
-        if(!l.tracks)continue;
-        l.tracks=l.tracks.map(t=>t===o?k:t);
-        l.uris=l.uris||{};l.uris[k]=l.uris[k]||l.uris[o]||o;delete l.uris[o];
+  const moved=new Map();
+  reindex();
+  for(const keys of byName.values()){
+    if(keys.length<2)continue;
+    keys.sort((a,b)=>db.songs[b].steps.length-db.songs[a].steps.length);
+    keys.forEach((k,i)=>{
+      const x=db.songs[k];if(!x)return;
+      for(const o of keys.slice(i+1)){
+        const y=db.songs[o];
+        if(!y||!same(x,y)||(y.steps.length&&sig(x)!==sig(y)))continue;
+        delete db.songs[o];moved.set(o,k);
       }
-    }
-  });
-  save();
+    });
+  }
+  if(!moved.size)return;
+  for(const a in db.alias)if(moved.has(db.alias[a]))db.alias[a]=moved.get(db.alias[a]);
+  for(const [o,k] of moved)db.alias[o]=k;
+  for(const l of db.lists){
+    if(!l.tracks)continue;
+    l.uris=l.uris||{};
+    l.tracks=l.tracks.map(t=>{const k=moved.get(t);if(!k)return t;l.uris[k]=l.uris[k]||l.uris[t]||t;delete l.uris[t];return k});
+  }
+  reindex();save();
 }
 
 /* ---------- Spotify (PKCE) ---------- */
@@ -138,8 +172,8 @@ async function poll(){
   try{
     const j=await api('/me/player/currently-playing');
     const old=player.id,was=player.playing;
-    if(j&&j.item&&j.item.type==='track')player={id:ensure(meta(j.item)),playing:j.is_playing};
-    else player.playing=false;
+    if(j&&j.item&&j.item.type==='track')player={id:ensure(meta(j.item)),playing:j.is_playing,pos:(j.progress_ms||0)/1000,dur:j.item.duration_ms/1000,at:Date.now()};
+    else{player.pos=position();player.playing=false}
     if(was!==player.playing)bar();
     const had=msg;msg='';
     if(view==='live'&&(old!==player.id||had)){if(old!==player.id)scrollTo(0,0);render()}
@@ -207,6 +241,19 @@ function bar(){
   el.innerHTML=`<button data-a="prev" aria-label="Zurück">⏮︎</button><button data-a="toggle" aria-label="${player.playing?'Pause':'Abspielen'}">${player.playing?'⏸︎':'▶︎'}</button><button data-a="next" aria-label="Weiter">⏭︎</button>`;
 }
 
+/* ---------- Fortschritt ---------- */
+function position(){const t=(player.pos||0)+(player.playing?(Date.now()-player.at)/1000:0);return Math.min(t,player.dur||0)}
+const mmss=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
+function tick(){
+  const el=$('#progress');if(!el)return;
+  const on=player.dur&&el.dataset.id===player.id;
+  el.style.visibility=on?'visible':'hidden';
+  if(!on)return;
+  const t=position();
+  el.querySelector('i').style.width=t/player.dur*100+'%';
+  $('#t0').textContent=mmss(t);$('#t1').textContent='−'+mmss(player.dur-t);
+}
+
 /* ---------- Ansichten ---------- */
 const detail=s=>[s.foot&&'Füße: '+s.foot,s.tempo,s.hands].filter(Boolean).map(esc).join(' · ');
 function sheet(sg){
@@ -223,12 +270,26 @@ function fit(){
   const room=innerHeight-$('#nav').offsetHeight-8;
   while(size>12&&el.getBoundingClientRect().bottom+scrollY>room)el.style.fontSize=(--size)+'px';
 }
+function results(text){
+  const q=norm(text), l=db.lists.find(x=>x.id===listId);
+  const inLists=new Map();
+  for(const x of db.lists)if(x!==l)for(const k of new Set(x.tracks||[]))inLists.has(k)?inLists.get(k).push(x.name):inLists.set(k,[x.name]);
+  let ids=(l?[...new Set(l.tracks||[])]:Object.keys(db.songs)).filter(k=>song(k)&&(!q||norm(song(k).title+' '+song(k).artist).includes(q)));
+  // Gesamtliste: Lieder mit Sprüngen zuerst, höchstens 100 anzeigen
+  if(!l)ids.sort((a,b)=>hasSteps(b)-hasSteps(a)||song(a).title.localeCompare(song(b).title,'de'));
+  const more=!l&&ids.length>100?ids.length-100:0;
+  if(more)ids=ids.slice(0,100);
+  return ids.map(id=>{
+    const sg=song(id), also=inLists.get(id);
+    return `<div class="line item"><button class="step" data-a="open" data-id="${esc(id)}"><span class="grow"><b>${esc(sg.title)}</b><br><span class="mu">${esc(sg.artist)} · ${hasSteps(id)?sg.steps.length+' Sprünge':'leer'}${also?`<br>${l?'auch in':'in'}: ${also.map(esc).join(', ')}`:''}</span></span></button>${l&&connected()?`<button data-a="playsong" data-id="${esc(id)}" aria-label="Abspielen">▶︎</button>`:''}</div>`;
+  }).join('')+(more?`<p class="mu">${more} weitere: bitte oben suchen.</p>`:'');
+}
 const views={
   live(){
     const id=currentId(), sg=id&&song(id);
     let h=msg?`<p class="bad">${esc(msg)}</p>`:'';
-    if(!sg)return h+`<h1>JumpCoach</h1><div class="card">${connected()?'Starte ein Lied in Spotify. Die passenden Sprünge erscheinen hier.':'Verbinde Spotify unter „Mehr“, oder öffne ein Lied unter „Lieder“.'}</div>`;
-    return h+`<div class="row"><div class="grow"><h1 class="song">${esc(sg.title)}</h1><div class="mu">${esc(sg.artist)}</div></div><button class="pri" data-a="add">+ Sprung</button>${manual?'<button data-a="mstop">Schließen</button>':''}</div>${sheet(sg)}`;
+    if(!sg)return h+`<h1>JumpCoach</h1><div class="card">${connected()?'Starte ein Lied in Spotify. Die passenden Sprünge erscheinen hier.':'Verbinde Spotify unter „Mehr“, oder öffne ein Lied unter „Lieder“.'}</div><p class="mu">Version ${VERSION}</p>`;
+    return h+`<div class="row"><div class="grow"><h1 class="song">${esc(sg.title)}</h1><div class="mu">${esc(sg.artist)}</div></div><button class="pri" data-a="add">+ Sprung</button></div><div id="progress" data-id="${esc(id)}"><div class="bar"><i></i></div><div class="time"><span id="t0"></span><span id="t1"></span></div></div>${sheet(sg)}`;
   },
   songs(){
     if(openId&&song(openId)){
@@ -236,19 +297,13 @@ const views={
       return `<div class="row" style="margin-top:8px"><button data-a="back" aria-label="Zurück">‹</button><div class="grow"><h1 class="song">${esc(sg.title)}</h1><div class="mu">${esc(sg.artist)}</div></div><button class="pri" data-a="add">+ Sprung</button></div>${sheet(sg)}
       <p class="row"><button data-a="export1">Dieses Lied sichern</button><button class="bad" data-a="delsong">Lied löschen</button></p>`;
     }
-    const songBtn=(id,l)=>{
-      const sg=song(id);if(!sg)return '';
-      const also=db.lists.filter(x=>x!==l&&x.tracks?.includes(id)).map(x=>x.name);
-      return `<div class="line item" data-s="${esc(norm(sg.title+' '+sg.artist))}"><button class="step" data-a="open" data-id="${esc(id)}"><span class="grow"><b>${esc(sg.title)}</b><br><span class="mu">${esc(sg.artist)} · ${hasSteps(id)?sg.steps.length+' Sprünge':'leer'}${also.length?`<br>${l?'auch in':'in'}: ${also.map(esc).join(', ')}`:''}</span></span></button>${l&&connected()?`<button data-a="playsong" data-id="${esc(id)}" aria-label="Abspielen">▶︎</button>`:''}</div>`;
-    };
-    const search='<input id="q" type="search" placeholder="Lied oder Interpret suchen …">';
     const l=db.lists.find(x=>x.id===listId);
-    if(l)return `<p><button data-a="backlist">‹ Zurück</button></p><h1>${esc(l.name)}</h1><p class="row">${connected()?'<button class="pri grow" data-a="playlist">▶︎ Playlist abspielen</button>':''}<button data-a="tracks">Aktualisieren</button></p>${search}${l.tracks?[...new Set(l.tracks)].map(id=>songBtn(id,l)).join(''):'<p class="mu">Noch nicht geladen.</p>'}`;
-    const all=Object.keys(db.songs).sort((a,b)=>song(a).title.localeCompare(song(b).title,'de'));
+    const search='<input id="q" type="search" placeholder="Lied oder Interpret suchen …">';
+    if(l)return `<p><button data-a="backlist">‹ Zurück</button></p><h1>${esc(l.name)}</h1><p class="row">${connected()?'<button class="pri grow" data-a="playlist">▶︎ Playlist abspielen</button>':''}<button data-a="tracks">Aktualisieren</button></p>${search}<div id="results">${l.tracks?results(''):'<p class="mu">Noch nicht geladen.</p>'}</div>`;
     return `<h1>Lieder</h1>${search}
     <div id="lists"><h2>Trainingstage</h2>${loading?`<p class="mu">${loading}</p>`:connected()?'<p><button data-a="lists">Playlists aus Spotify laden</button></p>':''}
     ${db.lists.map(p=>`<button class="step" data-a="list" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}</div>
-    <h2>Alle Lieder</h2>${all.map(id=>songBtn(id)).join('')}<p><button data-a="newsong">+ Lied von Hand anlegen</button></p>`;
+    <h2>Alle Lieder</h2><div id="results">${results('')}</div><p><button data-a="newsong">+ Lied von Hand anlegen</button></p>`;
   },
   moves(){
     const block=(key,title)=>`<h2>${title}</h2>${db[key].map((m,i)=>`<div class="row" style="margin:6px 0"><span class="grow">${esc(m)}</span><button data-a="ren" data-k="${key}" data-i="${i}">Ändern</button><button class="bad" data-a="delm" data-k="${key}" data-i="${i}" aria-label="Löschen">✕</button></div>`).join('')}<p><button data-a="addm" data-k="${key}">+ Hinzufügen</button></p>`;
@@ -259,7 +314,7 @@ const views={
     <p class="row"><button class="pri" data-a="backup">Alles sichern</button><button data-a="each">Eine Datei pro Lied</button><button data-a="import">Wiederherstellen</button></p></div>
     <div class="card"><h2 style="margin-top:0">Spotify ${connected()?'✓ verbunden':''}</h2><label>Client-ID</label><input id="cid" value="${esc(ls('sp.cid')||'')}" autocapitalize="off" autocorrect="off">
     <label>Redirect URI (genau so bei Spotify eintragen)</label><input readonly value="${esc(redirectUri())}">
-    <p class="row"><button class="pri" data-a="login">Verbinden</button>${connected()?'<button data-a="logout">Trennen</button>':''}</p></div>`;
+    <p class="row"><button class="pri" data-a="login">Verbinden</button>${connected()?'<button data-a="logout">Trennen</button>':''}</p></div><p class="mu">JumpCoach Version ${VERSION} · ${Object.keys(db.songs).length} Lieder gespeichert</p>`;
   }
 };
 function render(){
@@ -267,7 +322,7 @@ function render(){
   $('#nav').innerHTML=(connected()?'<div id="ctl"></div>':'')+[['live','▶ Live'],['songs','♫ Lieder'],['moves','☰ Sprünge'],['more','⚙ Mehr']].map(([v,n])=>`<button data-a="nav" data-v="${v}" class="${v===view?'on':''}">${n}</button>`).join('');
   bar();
   document.body.style.paddingBottom=$('#nav').offsetHeight+10+'px';
-  fit();
+  tick();fit();
 }
 addEventListener('resize',fit);
 
@@ -336,7 +391,7 @@ $('#file').onchange=async e=>{
 /* ---------- Aktionen ---------- */
 const actions={
   prev:()=>{control('POST','previous')},next:()=>{control('POST','next')},
-  toggle:()=>{const p=player.playing;control('PUT',p?'pause':'play').then(ok=>{if(ok){player.playing=!p;bar()}})},
+  toggle:()=>{const p=player.playing,t=position();control('PUT',p?'pause':'play').then(ok=>{if(ok){player.pos=t;player.at=Date.now();player.playing=!p;bar()}})},
   playlist:()=>{playList(listId)},playsong:b=>{playList(listId,b.dataset.id)},
   nav:b=>{view=b.dataset.v;openId=listId=null;scrollTo(0,0)},
   open:b=>{openId=b.dataset.id;scrollTo(0,0)},back:()=>{openId=null},
@@ -345,7 +400,7 @@ const actions={
   add:()=>editStep(view==='live'?currentId():openId),
   edit:b=>editStep(view==='live'?currentId():openId,b.dataset.id),
   newsong:()=>{const t=prompt('Titel des Liedes');if(!t?.trim())return;const id='hand-'+uid();ensure({id,title:t.trim(),artist:prompt('Interpret (optional)')||'',dur:0});openId=id},
-  delsong:()=>{if(!confirm('Lied mit allen Sprüngen löschen?'))return;delete db.songs[openId];for(const a in db.alias)if(db.alias[a]===openId)delete db.alias[a];db.lists.forEach(l=>l.tracks&&(l.tracks=l.tracks.filter(i=>i!==openId)));if(player.id===openId)player.id=null;openId=null;save()},
+  delsong:()=>{if(!confirm('Lied mit allen Sprüngen löschen?'))return;delete db.songs[openId];setTimeout(reindex);for(const a in db.alias)if(db.alias[a]===openId)delete db.alias[a];db.lists.forEach(l=>l.tracks&&(l.tracks=l.tracks.filter(i=>i!==openId)));if(player.id===openId)player.id=null;openId=null;save()},
   mstop:()=>{openId=manual.id;manual=null;view='songs'},
   addm:b=>{const v=prompt('Neuer Eintrag')?.trim();if(v&&!db[b.dataset.k].includes(v)){db[b.dataset.k].push(v);save()}},
   ren:b=>{const {k,i}=b.dataset,old=db[k][i],v=prompt('Neuer Name',old)?.trim();if(!v||v===old)return;db[k][i]=v;const f=k==='moves'?'move':'foot';Object.values(db.songs).forEach(s=>s.steps.forEach(x=>x[f]===old&&(x[f]=v)));save()},
@@ -354,7 +409,7 @@ const actions={
   each:()=>{const ids=Object.keys(db.songs).filter(hasSteps);if(!ids.length)return alert('Noch keine Lieder mit Sprüngen.');share(ids.map(songFile))},
   export1:()=>{share([songFile(openId)])},
   import:()=>$('#file').click(),
-  login:()=>{login()},logout:()=>{logout();player.id=null}
+  login:()=>{flush().then(login)},logout:()=>{logout();player.id=null}
 };
 document.addEventListener('click',e=>{
   const b=e.target.closest('[data-a]');if(!b||b.closest('dialog'))return;
@@ -364,9 +419,8 @@ document.addEventListener('click',e=>{
 document.addEventListener('input',e=>{
   if(e.target.id==='cid')ls('sp.cid',e.target.value.trim());
   if(e.target.id==='q'){
-    const q=norm(e.target.value);
-    document.querySelectorAll('.item').forEach(b=>b.style.display=b.dataset.s.includes(q)?'':'none');
-    if($('#lists'))$('#lists').style.display=q?'none':'';
+    $('#results').innerHTML=results(e.target.value);
+    if($('#lists'))$('#lists').style.display=e.target.value?'none':'';
   }
 });
 
@@ -376,6 +430,8 @@ async function keepAwake(){try{if(!document.hidden)lock=await navigator.wakeLock
 document.addEventListener('visibilitychange',()=>{keepAwake();poll()});
 document.addEventListener('pointerdown',()=>{if(!lock||lock.released)keepAwake()});
 (async()=>{
+  try{await load();reindex()}
+  catch(e){$('#app').innerHTML=`<h1>JumpCoach</h1><p>Die Daten konnten nicht geladen werden. Bitte die App ganz schließen und neu öffnen. Nicht löschen.</p><p class="mu">Version ${VERSION} · ${esc(e?.message||e)}</p>`;return}
   const q=new URLSearchParams(location.search);
   if(q.has('code')||q.has('error')){
     history.replaceState({},'',location.pathname);view='more';
@@ -384,8 +440,9 @@ document.addEventListener('pointerdown',()=>{if(!lock||lock.released)keepAwake()
       await token({grant_type:'authorization_code',code:q.get('code'),redirect_uri:redirectUri(),code_verifier:ls('sp.ver')});view='live';
     }catch(e){alert('Spotify: '+e.message)}
   }
-  dedupe();render();poll();
-  setInterval(poll,3000);
+  try{dedupe()}catch(e){console.error(e)}
+  render();poll();
+  setInterval(poll,3000);setInterval(tick,500);
   navigator.storage?.persist?.();
   if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js');
 })();
