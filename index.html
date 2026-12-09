@@ -21,19 +21,21 @@ button{cursor:pointer}
 .pri{background:var(--ac);color:#111;border-color:var(--ac);font-weight:700}
 .bad{color:var(--bad)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row>.grow{flex:1;min-width:0}
+hr{border:0;border-top:1px solid var(--line);margin:12px 0}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
 .on{border-color:var(--ac);color:var(--ac)}
 label{display:block;margin:10px 0 4px;color:var(--mu);font-size:14px}
-.part{margin:.5em 0 .15em;color:var(--ac);font-weight:700;font-size:.85em;text-transform:uppercase}
 .step{display:flex;gap:10px;align-items:center;width:100%;text-align:left;margin:6px 0}
 .sheet .step{min-height:0;margin:.2em 0;padding:.3em .55em;font-size:inherit;line-height:1.25;align-items:baseline}
-.cnt{min-width:2.8em;color:var(--mu);font-weight:700}
 .grow b{overflow-wrap:anywhere}
 .sheet h1,h1.song{font-size:20px;margin:8px 0 0}
-nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
-nav button{flex:1;border:0}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;background:var(--card);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;border:0;padding:10px 2px;font-size:15px;white-space:nowrap}
+#ctl{display:flex;width:100%;border-bottom:1px solid var(--line);margin-bottom:4px}#ctl button{font-size:24px}
+.line{display:flex;gap:6px}.line>.step{flex:1;min-width:0}.line>button:not(.step){margin:6px 0}
 dialog{background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:16px;width:min(94vw,460px);max-height:88vh}
 dialog::backdrop{background:#000b}
+dialog .row{position:sticky;bottom:-16px;background:var(--card);padding:10px 0}
 </style>
 </head>
 <body>
@@ -51,7 +53,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 
-let db={moves:[...MOVES],feet:[...FEET],songs:{},lists:[],lastBackup:0};
+let db={alias:{},moves:[...MOVES],feet:[...FEET],songs:{},lists:[],lastBackup:0};
 try{Object.assign(db,JSON.parse(localStorage.getItem(KEY))||{})}catch(e){}
 function save(){try{localStorage.setItem(KEY,JSON.stringify(db))}catch(e){alert('Speichern fehlgeschlagen. Bitte sofort eine Sicherung erstellen.')}}
 
@@ -63,16 +65,38 @@ let msg='';
 const currentId=()=>manual?manual.id:player.id;
 const song=id=>db.songs[id];
 const hasSteps=id=>(song(id)?.steps.length||0)>0;
+const norm=v=>String(v||'').toLowerCase().normalize('NFKC').replace(/\s+/g,' ').trim();
+const same=(a,b)=>norm(a.title)===norm(b.title)&&norm(a.artist)===norm(b.artist)&&(a.dur&&b.dur?Math.abs(a.dur-b.dur)<=3:!!norm(a.artist));
+// liefert den Schlüssel des Datensatzes zu einem Spotify-Lied (Doppel teilen sich einen)
 function ensure(meta){
-  if(!db.songs[meta.id]){
-    // gleiche Aufnahme unter anderer Spotify-ID: vorhandene Sprünge übernehmen
-    const twin=Object.values(db.songs).find(s=>s.title===meta.title&&s.artist===meta.artist&&s.steps.length);
-    db.songs[meta.id]={...meta,steps:twin?twin.steps.map(x=>({...x,id:uid()})):[]};save();
-  }
-  return db.songs[meta.id];
+  const a=db.alias[meta.id];if(a&&db.songs[a])return a;
+  if(db.songs[meta.id])return meta.id;
+  const twin=Object.keys(db.songs).find(k=>same(db.songs[k],meta));
+  if(twin){db.alias[meta.id]=twin;save();return twin}
+  db.songs[meta.id]={...meta,steps:[]};save();return meta.id;
+}
+// früher angelegte Doppel zusammenführen, ohne unterschiedliche Sprünge zu verlieren
+function dedupe(){
+  const sig=x=>JSON.stringify(x.steps.map(t=>[t.move,t.foot,t.tempo,t.hands,t.note]));
+  const keys=Object.keys(db.songs).sort((a,b)=>db.songs[b].steps.length-db.songs[a].steps.length);
+  keys.forEach((k,i)=>{
+    const x=db.songs[k];if(!x)return;
+    for(const o of keys.slice(i+1)){
+      const y=db.songs[o];
+      if(!y||!same(x,y)||(y.steps.length&&sig(x)!==sig(y)))continue;
+      delete db.songs[o];db.alias[o]=k;
+      for(const a in db.alias)if(db.alias[a]===o)db.alias[a]=k;
+      for(const l of db.lists){
+        if(!l.tracks)continue;
+        l.tracks=l.tracks.map(t=>t===o?k:t);
+        l.uris=l.uris||{};l.uris[k]=l.uris[k]||l.uris[o]||o;delete l.uris[o];
+      }
+    }
+  });
+  save();
 }
 
-/* ---------- Spotify (PKCE, nur lesen) ---------- */
+/* ---------- Spotify (PKCE) ---------- */
 const redirectUri=()=>location.origin+location.pathname.replace(/index\.html$/,'');
 const ls=(k,v)=>v===undefined?localStorage.getItem(k):v===null?localStorage.removeItem(k):localStorage.setItem(k,v);
 const connected=()=>!!ls('sp.refresh');
@@ -85,7 +109,7 @@ async function login(){
   const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(ver));
   const ch=btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   ls('sp.ver',ver);ls('sp.state',state);
-  location.href='https://accounts.spotify.com/authorize?'+new URLSearchParams({response_type:'code',client_id:cid,redirect_uri:redirectUri(),state,code_challenge_method:'S256',code_challenge:ch,scope:'user-read-currently-playing user-read-playback-state playlist-read-private playlist-read-collaborative'});
+  location.href='https://accounts.spotify.com/authorize?'+new URLSearchParams({response_type:'code',client_id:cid,redirect_uri:redirectUri(),state,code_challenge_method:'S256',code_challenge:ch,scope:'user-modify-playback-state user-read-currently-playing user-read-playback-state playlist-read-private playlist-read-collaborative'});
 }
 async function token(params){
   const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:(ls('sp.cid')||'').trim(),...params})});
@@ -113,42 +137,83 @@ async function poll(){
   polling=true;
   try{
     const j=await api('/me/player/currently-playing');
-    const old=player.id;
-    if(j&&j.item&&j.item.type==='track'){const m=meta(j.item);ensure(m);player={id:m.id}}
+    const old=player.id,was=player.playing;
+    if(j&&j.item&&j.item.type==='track')player={id:ensure(meta(j.item)),playing:j.is_playing};
+    else player.playing=false;
+    if(was!==player.playing)bar();
     const had=msg;msg='';
     if(view==='live'&&(old!==player.id||had)){if(old!==player.id)scrollTo(0,0);render()}
   }catch(e){msg=e.message;if(view==='live')render()}
   finally{polling=false}
 }
+async function fetchTracks(l){
+  const ids=[],uris={};let url='/playlists/'+l.id+'/items?limit=50';
+  while(url){
+    const j=await api(url);
+    for(const it of j.items){const t=it.item||it.track;if(t&&t.type==='track'){const m=meta(t),k=ensure(m);ids.push(k);uris[k]=m.id}}
+    url=j.next;
+  }
+  l.tracks=ids;l.uris=uris;save();
+}
+let loading='';
 async function loadLists(){
+  if(loading)return;
   try{
+    loading='Playlists werden geladen …';render();
     const out=[];let url='/me/playlists?limit=50';
     while(url){const j=await api(url);out.push(...j.items.filter(Boolean));url=j.next}
-    db.lists=out.map(p=>({id:p.id,name:p.name,tracks:db.lists.find(l=>l.id===p.id)?.tracks||null}));
-    save();render();
+    db.lists=out.map(p=>{const o=db.lists.find(l=>l.id===p.id);return {id:p.id,name:p.name,tracks:o?.tracks||null,uris:o?.uris||{}}});
+    save();
+    let skipped=0;
+    for(const [n,l] of db.lists.entries()){
+      loading=`Lieder werden geladen (${n+1} von ${db.lists.length}) …`;if(view==='songs'&&!listId&&!openId&&!$('#q')?.value)render();
+      try{await fetchTracks(l)}catch(e){if(Date.now()<wait)throw e;skipped++}
+    }
+    if(skipped)alert(skipped+' Playlist(s) übersprungen. Spotify gibt Lieder nur für eigene oder gemeinsame Playlists heraus.');
   }catch(e){alert(e.message)}
+  loading='';render();
 }
 async function loadTracks(l){
+  try{await fetchTracks(l);render()}
+  catch(e){alert(e.message+'\nHinweis: Spotify gibt Lieder nur für eigene oder gemeinsame Playlists heraus.')}
+}
+
+/* ---------- Spotify steuern ---------- */
+async function send(method,path,body){
+  if(Date.now()>+ls('sp.exp'))await token({grant_type:'refresh_token',refresh_token:ls('sp.refresh')});
+  return fetch('https://api.spotify.com/v1'+path,{method,headers:{Authorization:'Bearer '+ls('sp.access'),'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
+}
+async function control(method,cmd,body){
   try{
-    const ids=[];let url='/playlists/'+l.id+'/items?limit=50';
-    while(url){
-      const j=await api(url);
-      for(const it of j.items){const t=it.item||it.track;if(t&&t.type==='track'){const m=meta(t);ensure(m);ids.push(m.id)}}
-      url=j.next;
+    let r=await send(method,'/me/player/'+cmd,body);
+    if(r.status===404){ // kein aktives Gerät: erstes verfügbares nehmen
+      const dev=(await api('/me/player/devices')).devices.find(d=>!d.is_restricted);
+      if(!dev)return alert('Öffne zuerst kurz die Spotify-App und komm dann zurück.');
+      r=await send(method,'/me/player/'+cmd+'?device_id='+encodeURIComponent(dev.id),body);
     }
-    l.tracks=ids;save();render();
-  }catch(e){alert(e.message+'\nHinweis: Spotify gibt Lieder nur für eigene oder gemeinsame Playlists heraus.')}
+    if(r.status===401||r.status===403)return alert('Spotify erlaubt das noch nicht. Bitte unter „Mehr“ auf „Trennen“ und dann neu „Verbinden“.');
+    if(!r.ok)return alert('Spotify-Fehler '+r.status);
+    manual=null;setTimeout(poll,600);return true;
+  }catch(e){alert(e.message)}
+}
+function playList(pid,songId){
+  const body={context_uri:'spotify:playlist:'+pid};
+  const t=songId&&(db.lists.find(l=>l.id===pid)?.uris?.[songId]||songId);
+  if(t&&/^[A-Za-z0-9]{22}$/.test(t))body.offset={uri:'spotify:track:'+t};
+  view='live';listId=openId=null;render();control('PUT','play',body);
+}
+function bar(){
+  const el=$('#ctl');if(!el)return;
+  el.innerHTML=`<button data-a="prev" aria-label="Zurück">⏮︎</button><button data-a="toggle" aria-label="${player.playing?'Pause':'Abspielen'}">${player.playing?'⏸︎':'▶︎'}</button><button data-a="next" aria-label="Weiter">⏭︎</button>`;
 }
 
 /* ---------- Ansichten ---------- */
 const detail=s=>[s.foot&&'Füße: '+s.foot,s.tempo,s.hands].filter(Boolean).map(esc).join(' · ');
 function sheet(sg){
   if(!sg.steps.length)return '<p class="mu">Noch keine Sprünge. Tippe auf „+ Sprung“.</p>';
-  let last='';
   return '<div class="sheet" id="sheet">'+sg.steps.map(s=>{
-    const head=s.part&&s.part!==last?`<div class="part">${esc(s.part)}</div>`:'';last=s.part||last;
     const d=[detail(s),esc(s.note||'')].filter(Boolean).join(' · ');
-    return head+`<button class="step" data-a="edit" data-id="${s.id}"><span class="cnt">${esc(s.count||'•')}</span><span class="grow"><b>${esc(s.move)}</b>${d?` <span class="mu">${d}</span>`:''}</span></button>`;
+    return `<button class="step" data-a="edit" data-id="${s.id}"><span class="grow"><b>${esc(s.move)}</b>${d?` <span class="mu">${d}</span>`:''}</span></button>`;
   }).join('')+'</div>';
 }
 // Schrift so wählen, dass das ganze Lied auf eine Seite passt
@@ -171,13 +236,19 @@ const views={
       return `<div class="row" style="margin-top:8px"><button data-a="back" aria-label="Zurück">‹</button><div class="grow"><h1 class="song">${esc(sg.title)}</h1><div class="mu">${esc(sg.artist)}</div></div><button class="pri" data-a="add">+ Sprung</button></div>${sheet(sg)}
       <p class="row"><button data-a="export1">Dieses Lied sichern</button><button class="bad" data-a="delsong">Lied löschen</button></p>`;
     }
-    const songBtn=id=>{const s=song(id);return s?`<button class="step" data-a="open" data-id="${esc(id)}"><span class="grow"><b>${esc(s.title)}</b><br><span class="mu">${esc(s.artist)}</span></span><span class="mu">${hasSteps(id)?s.steps.length+' Sprünge':'leer'}</span></button>`:''};
+    const songBtn=(id,l)=>{
+      const sg=song(id);if(!sg)return '';
+      const also=db.lists.filter(x=>x!==l&&x.tracks?.includes(id)).map(x=>x.name);
+      return `<div class="line item" data-s="${esc(norm(sg.title+' '+sg.artist))}"><button class="step" data-a="open" data-id="${esc(id)}"><span class="grow"><b>${esc(sg.title)}</b><br><span class="mu">${esc(sg.artist)} · ${hasSteps(id)?sg.steps.length+' Sprünge':'leer'}${also.length?`<br>${l?'auch in':'in'}: ${also.map(esc).join(', ')}`:''}</span></span></button>${l&&connected()?`<button data-a="playsong" data-id="${esc(id)}" aria-label="Abspielen">▶︎</button>`:''}</div>`;
+    };
+    const search='<input id="q" type="search" placeholder="Lied oder Interpret suchen …">';
     const l=db.lists.find(x=>x.id===listId);
-    if(l)return `<p><button data-a="backlist">‹ Zurück</button></p><h1>${esc(l.name)}</h1><p><button data-a="tracks">Lieder aus Spotify aktualisieren</button></p>${l.tracks?l.tracks.map(songBtn).join(''):'<p class="mu">Noch nicht geladen.</p>'}`;
+    if(l)return `<p><button data-a="backlist">‹ Zurück</button></p><h1>${esc(l.name)}</h1><p class="row">${connected()?'<button class="pri grow" data-a="playlist">▶︎ Playlist abspielen</button>':''}<button data-a="tracks">Aktualisieren</button></p>${search}${l.tracks?[...new Set(l.tracks)].map(id=>songBtn(id,l)).join(''):'<p class="mu">Noch nicht geladen.</p>'}`;
     const all=Object.keys(db.songs).sort((a,b)=>song(a).title.localeCompare(song(b).title,'de'));
-    return `<h1>Trainingstage</h1>${connected()?'<p><button data-a="lists">Playlists aus Spotify laden</button></p>':''}
-    ${db.lists.map(p=>`<button class="step" data-a="list" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}
-    <h2>Alle Lieder</h2><input id="q" placeholder="Suchen …"><div id="all">${all.map(songBtn).join('')}</div><p><button data-a="newsong">+ Lied von Hand anlegen</button></p>`;
+    return `<h1>Lieder</h1>${search}
+    <div id="lists"><h2>Trainingstage</h2>${loading?`<p class="mu">${loading}</p>`:connected()?'<p><button data-a="lists">Playlists aus Spotify laden</button></p>':''}
+    ${db.lists.map(p=>`<button class="step" data-a="list" data-id="${esc(p.id)}">${esc(p.name)}</button>`).join('')}</div>
+    <h2>Alle Lieder</h2>${all.map(id=>songBtn(id)).join('')}<p><button data-a="newsong">+ Lied von Hand anlegen</button></p>`;
   },
   moves(){
     const block=(key,title)=>`<h2>${title}</h2>${db[key].map((m,i)=>`<div class="row" style="margin:6px 0"><span class="grow">${esc(m)}</span><button data-a="ren" data-k="${key}" data-i="${i}">Ändern</button><button class="bad" data-a="delm" data-k="${key}" data-i="${i}" aria-label="Löschen">✕</button></div>`).join('')}<p><button data-a="addm" data-k="${key}">+ Hinzufügen</button></p>`;
@@ -193,7 +264,9 @@ const views={
 };
 function render(){
   $('#app').innerHTML=views[view]();
-  $('#nav').innerHTML=[['live','▶ Live'],['songs','♫ Lieder'],['moves','☰ Sprünge'],['more','⚙ Mehr']].map(([v,n])=>`<button data-a="nav" data-v="${v}" class="${v===view?'on':''}">${n}</button>`).join('');
+  $('#nav').innerHTML=(connected()?'<div id="ctl"></div>':'')+[['live','▶ Live'],['songs','♫ Lieder'],['moves','☰ Sprünge'],['more','⚙ Mehr']].map(([v,n])=>`<button data-a="nav" data-v="${v}" class="${v===view?'on':''}">${n}</button>`).join('');
+  bar();
+  document.body.style.paddingBottom=$('#nav').offsetHeight+10+'px';
   fit();
 }
 addEventListener('resize',fit);
@@ -201,14 +274,12 @@ addEventListener('resize',fit);
 /* ---------- Sprung bearbeiten ---------- */
 function editStep(songId,stepId){
   const sg=song(songId), old=sg.steps.find(s=>s.id===stepId);
-  const s=old?{...old}:{id:uid(),part:sg.steps.at(-1)?.part||'',count:'',move:'',foot:'',tempo:'',hands:'',note:''};
+  const s=old?{...old}:{id:uid(),move:'',foot:'',tempo:'',hands:'',note:''};
   const d=$('#dlg');
   const chips=(f,list)=>`<div class="chips">${list.map(v=>`<button type="button" data-f="${f}" data-v="${esc(v)}" class="${s[f]===v?'on':''}">${esc(v)}</button>`).join('')}</div>`;
   const opts=s.move&&!db.moves.includes(s.move)?[s.move,...db.moves]:db.moves;
-  d.innerHTML=`<label>Liedteil (optional)</label><input id="ep" list="parts" value="${esc(s.part||'')}" placeholder="z. B. Intro, Strophe, Refrain"><datalist id="parts">${['Intro','Strophe','Pre-Chorus','Refrain','Bridge','Outro'].map(v=>`<option value="${v}">`).join('')}</datalist>
-  <label>Anzahl / Zählzeiten (optional)</label><input id="ec" value="${esc(s.count||'')}" placeholder="z. B. 4x8">
-  <label>Sprung</label>${chips('move',opts)}<label>Füße</label>${chips('foot',db.feet)}<label>Tempo</label>${chips('tempo',TEMPO)}<label>Hände</label>${chips('hands',HANDS)}
-  <label>Kommando / Notiz</label><input id="en" value="${esc(s.note)}" placeholder="z. B. 8 Zählzeiten, Arme hoch">
+  d.innerHTML=`${chips('move',opts)}<hr>${chips('foot',db.feet)}<hr>${chips('tempo',TEMPO)}<hr>${chips('hands',HANDS)}
+  <hr><input id="en" value="${esc(s.note)}" placeholder="Notiz" aria-label="Notiz">
   <div class="row" style="margin-top:14px"><button class="pri grow" id="ok">Speichern</button><button id="no">Abbrechen</button>${old?'<button id="up">↑ Hoch</button><button id="down">↓ Runter</button><button id="dup">Verdoppeln</button><button id="rm" class="bad">Löschen</button>':''}</div>`;
   d.onclick=e=>{
     const b=e.target.closest('button');if(!b)return;
@@ -218,7 +289,7 @@ function editStep(songId,stepId){
     }
     if(['ok','up','down','dup'].includes(b.id)){
       if(!s.move)return alert('Bitte einen Sprung wählen.');
-      s.part=$('#ep').value.trim();s.count=$('#ec').value.trim();s.note=$('#en').value.trim();
+      s.note=$('#en').value.trim();
       const i=sg.steps.findIndex(x=>x.id===s.id);
       if(i<0)sg.steps.push(s);else sg.steps[i]=s;
       const j=b.id==='up'?i-1:b.id==='down'?i+1:i;
@@ -254,15 +325,19 @@ $('#file').onchange=async e=>{
         db.songs[id]={...s,steps:s.steps.map(x=>({...x,id:String(x.id).replace(/[^a-z0-9]/gi,'')}))};n++;
       }
       for(const k of ['moves','feet'])if(Array.isArray(j[k]))db[k]=[...new Set([...db[k],...j[k]])];
+      Object.assign(db.alias,j.alias||{});
       for(const l of j.lists||[])if(!db.lists.some(x=>x.id===l.id))db.lists.push(l);
     }catch(x){bad++}
   }
-  e.target.value='';save();render();
+  e.target.value='';dedupe();render();
   alert(n+' Lieder wiederhergestellt.'+(bad?' '+bad+' Datei(en) nicht lesbar.':''));
 };
 
 /* ---------- Aktionen ---------- */
 const actions={
+  prev:()=>{control('POST','previous')},next:()=>{control('POST','next')},
+  toggle:()=>{const p=player.playing;control('PUT',p?'pause':'play').then(ok=>{if(ok){player.playing=!p;bar()}})},
+  playlist:()=>{playList(listId)},playsong:b=>{playList(listId,b.dataset.id)},
   nav:b=>{view=b.dataset.v;openId=listId=null;scrollTo(0,0)},
   open:b=>{openId=b.dataset.id;scrollTo(0,0)},back:()=>{openId=null},
   list:b=>{listId=b.dataset.id;const l=db.lists.find(x=>x.id===listId);if(!l.tracks)loadTracks(l)},
@@ -270,12 +345,12 @@ const actions={
   add:()=>editStep(view==='live'?currentId():openId),
   edit:b=>editStep(view==='live'?currentId():openId,b.dataset.id),
   newsong:()=>{const t=prompt('Titel des Liedes');if(!t?.trim())return;const id='hand-'+uid();ensure({id,title:t.trim(),artist:prompt('Interpret (optional)')||'',dur:0});openId=id},
-  delsong:()=>{if(!confirm('Lied mit allen Sprüngen löschen?'))return;delete db.songs[openId];db.lists.forEach(l=>l.tracks&&(l.tracks=l.tracks.filter(i=>i!==openId)));if(player.id===openId)player.id=null;openId=null;save()},
+  delsong:()=>{if(!confirm('Lied mit allen Sprüngen löschen?'))return;delete db.songs[openId];for(const a in db.alias)if(db.alias[a]===openId)delete db.alias[a];db.lists.forEach(l=>l.tracks&&(l.tracks=l.tracks.filter(i=>i!==openId)));if(player.id===openId)player.id=null;openId=null;save()},
   mstop:()=>{openId=manual.id;manual=null;view='songs'},
   addm:b=>{const v=prompt('Neuer Eintrag')?.trim();if(v&&!db[b.dataset.k].includes(v)){db[b.dataset.k].push(v);save()}},
   ren:b=>{const {k,i}=b.dataset,old=db[k][i],v=prompt('Neuer Name',old)?.trim();if(!v||v===old)return;db[k][i]=v;const f=k==='moves'?'move':'foot';Object.values(db.songs).forEach(s=>s.steps.forEach(x=>x[f]===old&&(x[f]=v)));save()},
   delm:b=>{const {k,i}=b.dataset;if(confirm(`„${db[k][i]}“ aus der Liste entfernen? Gespeicherte Lieder bleiben unverändert.`)){db[k].splice(i,1);save()}},
-  backup:async()=>{if(await share([fileFor('JumpCoach Sicherung '+new Date().toISOString().slice(0,10),{app:'jumpcoach',moves:db.moves,feet:db.feet,lists:db.lists,songs:db.songs})])){db.lastBackup=Date.now();save();render()}},
+  backup:async()=>{if(await share([fileFor('JumpCoach Sicherung '+new Date().toISOString().slice(0,10),{app:'jumpcoach',moves:db.moves,feet:db.feet,lists:db.lists,alias:db.alias,songs:db.songs})])){db.lastBackup=Date.now();save();render()}},
   each:()=>{const ids=Object.keys(db.songs).filter(hasSteps);if(!ids.length)return alert('Noch keine Lieder mit Sprüngen.');share(ids.map(songFile))},
   export1:()=>{share([songFile(openId)])},
   import:()=>$('#file').click(),
@@ -284,11 +359,15 @@ const actions={
 document.addEventListener('click',e=>{
   const b=e.target.closest('[data-a]');if(!b||b.closest('dialog'))return;
   const a=b.dataset.a;actions[a](b);
-  if(!['add','edit','backup','each','export1','import','login'].includes(a))render();
+  if(!['prev','next','toggle','playlist','playsong','add','edit','backup','each','export1','import','login'].includes(a))render();
 });
 document.addEventListener('input',e=>{
   if(e.target.id==='cid')ls('sp.cid',e.target.value.trim());
-  if(e.target.id==='q'){const q=e.target.value.toLowerCase();document.querySelectorAll('#all .step').forEach(b=>b.style.display=b.textContent.toLowerCase().includes(q)?'':'none')}
+  if(e.target.id==='q'){
+    const q=norm(e.target.value);
+    document.querySelectorAll('.item').forEach(b=>b.style.display=b.dataset.s.includes(q)?'':'none');
+    if($('#lists'))$('#lists').style.display=q?'none':'';
+  }
 });
 
 /* ---------- Start ---------- */
@@ -305,7 +384,7 @@ document.addEventListener('pointerdown',()=>{if(!lock||lock.released)keepAwake()
       await token({grant_type:'authorization_code',code:q.get('code'),redirect_uri:redirectUri(),code_verifier:ls('sp.ver')});view='live';
     }catch(e){alert('Spotify: '+e.message)}
   }
-  render();poll();
+  dedupe();render();poll();
   setInterval(poll,3000);
   navigator.storage?.persist?.();
   if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js');
