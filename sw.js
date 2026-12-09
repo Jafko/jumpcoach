@@ -1,4 +1,4 @@
-const C='jumpcoach-3',F=['./','index.html','manifest.webmanifest','icon.png'];
+const C='jumpcoach-5',F=['./','index.html','manifest.webmanifest','icon.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(F))));
 self.addEventListener('fetch',e=>{
   const u=new URL(e.request.url);
